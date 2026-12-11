@@ -76,7 +76,7 @@
     </div>
     <div class="row">
       <button class="btn gold" id="saveOneBtn">この1枚を保存</button>
-      <button class="btn gold" id="saveAllBtn">全部まとめて保存</button>
+      <button class="btn gold" id="saveAllBtn">全部をZIPで保存</button>
     </div>
   </div>
 
@@ -246,17 +246,110 @@
     });
   });
 
+  // --- 最小ZIP生成（無圧縮STORE形式。JPEGは圧縮が効かないためこれで十分） ---
+  var crcTable = null;
+  function makeCrcTable() {
+    var t = [];
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  }
+  function crc32(u8) {
+    if (!crcTable) crcTable = makeCrcTable();
+    var crc = 0xFFFFFFFF;
+    for (var i = 0; i < u8.length; i++) crc = crcTable[(crc ^ u8[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+  function buildZip(entries, cb) {
+    var chunks = [], centrals = [], offset = 0;
+    var now = new Date();
+    var dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
+    var dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+    var i = 0;
+    function next() {
+      if (i >= entries.length) {
+        var cdStart = offset;
+        centrals.forEach(function (c) { chunks.push(c); offset += c.length; });
+        var end = new DataView(new ArrayBuffer(22));
+        end.setUint32(0, 0x06054b50, true);
+        end.setUint16(8, entries.length, true);
+        end.setUint16(10, entries.length, true);
+        end.setUint32(12, offset - cdStart, true);
+        end.setUint32(16, cdStart, true);
+        chunks.push(new Uint8Array(end.buffer));
+        cb(new Blob(chunks, { type: 'application/zip' }));
+        return;
+      }
+      var ent = entries[i];
+      var reader = new FileReader();
+      reader.onload = function () {
+        var data = new Uint8Array(reader.result);
+        var nameBytes = new TextEncoder().encode(ent.name);
+        var crc = crc32(data);
+        var local = new DataView(new ArrayBuffer(30));
+        local.setUint32(0, 0x04034b50, true);
+        local.setUint16(4, 20, true);
+        local.setUint16(6, 0x0800, true);
+        local.setUint16(8, 0, true);
+        local.setUint16(10, dosTime, true);
+        local.setUint16(12, dosDate, true);
+        local.setUint32(14, crc, true);
+        local.setUint32(18, data.length, true);
+        local.setUint32(22, data.length, true);
+        local.setUint16(26, nameBytes.length, true);
+        chunks.push(new Uint8Array(local.buffer));
+        chunks.push(nameBytes);
+        chunks.push(data);
+        var central = new DataView(new ArrayBuffer(46));
+        central.setUint32(0, 0x02014b50, true);
+        central.setUint16(4, 20, true);
+        central.setUint16(6, 20, true);
+        central.setUint16(8, 0x0800, true);
+        central.setUint16(10, 0, true);
+        central.setUint16(12, dosTime, true);
+        central.setUint16(14, dosDate, true);
+        central.setUint32(16, crc, true);
+        central.setUint32(20, data.length, true);
+        central.setUint32(24, data.length, true);
+        central.setUint16(28, nameBytes.length, true);
+        central.setUint32(42, offset, true);
+        var cbuf = new Uint8Array(46 + nameBytes.length);
+        cbuf.set(new Uint8Array(central.buffer), 0);
+        cbuf.set(nameBytes, 46);
+        centrals.push(cbuf);
+        offset += 30 + nameBytes.length + data.length;
+        i++;
+        next();
+      };
+      reader.readAsArrayBuffer(ent.blob);
+    }
+    next();
+  }
+
   $('saveAllBtn').addEventListener('click', function () {
     if (!files.length) return;
+    var btn = $('saveAllBtn');
+    btn.disabled = true;
+    showToast('ZIPにまとめているよ…');
+    var entries = [];
     var i = 0;
-    showToast('全' + files.length + '枚を保存していくよ');
     function next() {
-      if (i >= files.length) { showToast('全部保存できたよ！'); return; }
+      if (i >= files.length) {
+        buildZip(entries, function (zipBlob) {
+          download(zipBlob, 'artwork-all.zip');
+          btn.disabled = false;
+          showToast('ZIPで保存したよ！解凍して使ってね');
+        });
+        return;
+      }
       var item = files[i], n = i + 1;
       cropToBlob(item, function (b) {
-        if (b) download(b, 'artwork-' + pad(n) + '.jpg');
+        if (b) entries.push({ name: 'artwork-' + pad(n) + '.jpg', blob: b });
         i++;
-        setTimeout(next, 450);
+        next();
       });
     }
     next();
