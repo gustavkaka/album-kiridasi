@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0e0d0b">
+<title>ジャケット切り出し</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: #0e0d0b; color: #f2ede4;
+    font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Yu Gothic UI", sans-serif;
+    min-height: 100vh; padding: 20px 16px calc(28px + env(safe-area-inset-bottom));
+    user-select: none; -webkit-user-select: none;
+    overscroll-behavior: none;
+  }
+  .app-title { font-size: 22px; font-weight: 800; letter-spacing: .02em; margin: 4px 0 2px; }
+  .app-sub { font-size: 10px; letter-spacing: .42em; color: #c9a35f; margin: 0 0 18px; font-weight: 600; }
+  .pick-btn {
+    display: block; width: 100%; padding: 18px; border: none; border-radius: 16px;
+    background: #c9a35f; color: #171410; font-size: 16px; font-weight: 800; cursor: pointer;
+  }
+  .pick-btn:active { opacity: .85; }
+  .hint { font-size: 12px; color: #9a917f; line-height: 1.7; margin: 12px 2px 0; }
+  #stageWrap { margin-top: 18px; display: none; }
+  #counter { font-size: 13px; color: #9a917f; text-align: center; margin-bottom: 10px; letter-spacing: .08em; }
+  #frame {
+    position: relative; width: 100%; max-width: 430px; margin: 0 auto;
+    border-radius: 12px; overflow: hidden; background: #1a1712; touch-action: none;
+  }
+  #frame img { display: block; width: 100%; height: auto; pointer-events: none; }
+  #crop {
+    position: absolute; border: 2px solid #c9a35f; border-radius: 4px;
+    box-shadow: 0 0 0 9999px rgba(0,0,0,.55); cursor: move; touch-action: none;
+  }
+  #handle {
+    position: absolute; right: -16px; bottom: -16px; width: 32px; height: 32px;
+    background: #c9a35f; border-radius: 50%; border: 3px solid #0e0d0b; cursor: nwse-resize; touch-action: none;
+  }
+  .row { display: flex; gap: 10px; max-width: 430px; margin: 14px auto 0; }
+  .btn {
+    flex: 1; padding: 13px 6px; border-radius: 12px; border: 1px solid #3a342a;
+    background: #1d1a15; color: #f2ede4; font-size: 14px; font-weight: 700; cursor: pointer;
+  }
+  .btn:active { opacity: .8; }
+  .btn.gold { background: #c9a35f; border-color: #c9a35f; color: #171410; }
+  .btn:disabled { opacity: .35; }
+  #toast {
+    position: fixed; left: 50%; bottom: calc(26px + env(safe-area-inset-bottom));
+    transform: translateX(-50%) translateY(20px); background: #f2ede4; color: #171410;
+    padding: 10px 18px; border-radius: 999px; font-size: 13px; font-weight: 700;
+    opacity: 0; pointer-events: none; transition: all .25s ease; white-space: nowrap; z-index: 10;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+  <h1 class="app-title">ジャケット切り出し</h1>
+  <p class="app-sub">ARTWORK CROPPER</p>
+
+  <button class="pick-btn" id="pickBtn">スクショを選ぶ</button>
+  <input type="file" id="fileInput" accept="image/*" multiple hidden>
+  <p class="hint">Spotifyの再生画面のスクショをまとめて選んでね。枠は全画像共通で、ドラッグで移動・右下の丸で大きさ調整。スクショが全部同じ機種なら、最初に1枚だけ合わせれば残りはそのまま切れるよ。</p>
+
+  <div id="stageWrap">
+    <div id="counter">0 / 0</div>
+    <div id="frame">
+      <img id="preview" alt="">
+      <div id="crop"><div id="handle"></div></div>
+    </div>
+    <div class="row">
+      <button class="btn" id="prevBtn">← 前</button>
+      <button class="btn" id="presetBtn">枠を初期位置に</button>
+      <button class="btn" id="nextBtn">次 →</button>
+    </div>
+    <div class="row">
+      <button class="btn gold" id="saveOneBtn">この1枚を保存</button>
+      <button class="btn gold" id="saveAllBtn">全部まとめて保存</button>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+  // Spotify再生画面プリセット（921x2048スクショでの実測値）
+  var PRESET = { x: 0.057, y: 0.168, w: 0.885 };
+  var OUT = 640; // 出力サイズ(px)
+
+  var files = [];      // {img: HTMLImageElement, name: string}
+  var idx = 0;
+  var crop = { x: PRESET.x, y: PRESET.y, w: PRESET.w }; // x,wは幅比、yは高さ比
+
+  var $ = function (id) { return document.getElementById(id); };
+  var fileInput = $('fileInput'), stageWrap = $('stageWrap'), frame = $('frame'),
+      preview = $('preview'), cropEl = $('crop'), handle = $('handle'),
+      counter = $('counter'), toast = $('toast');
+
+  var toastTimer = null;
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 2200);
+  }
+
+  $('pickBtn').addEventListener('click', function () { fileInput.click(); });
+  fileInput.addEventListener('change', function () {
+    var list = Array.prototype.slice.call(fileInput.files || []);
+    if (!list.length) return;
+    var loaded = 0;
+    list.forEach(function (f) {
+      var url = URL.createObjectURL(f);
+      var img = new Image();
+      img.onload = function () {
+        files.push({ img: img, name: f.name });
+        loaded++;
+        if (loaded === list.length) {
+          idx = 0;
+          stageWrap.style.display = 'block';
+          render();
+          showToast(list.length + '枚読み込んだよ');
+        }
+      };
+      img.src = url;
+    });
+    fileInput.value = '';
+  });
+
+  function current() { return files[idx]; }
+
+  function render() {
+    var cur = current();
+    if (!cur) return;
+    preview.src = cur.img.src;
+    counter.textContent = (idx + 1) + ' / ' + files.length;
+    $('prevBtn').disabled = idx <= 0;
+    $('nextBtn').disabled = idx >= files.length - 1;
+    requestAnimationFrame(placeCrop);
+  }
+
+  // 切り出し枠の配置（画像の表示サイズ基準）
+  function placeCrop() {
+    var cur = current();
+    if (!cur) return;
+    var fw = frame.clientWidth;
+    var fh = fw * cur.img.naturalHeight / cur.img.naturalWidth;
+    var sizePx = crop.w * cur.img.naturalWidth;             // 実ピクセルの一辺
+    cropEl.style.left = (crop.x * 100) + '%';
+    cropEl.style.width = (crop.w * 100) + '%';
+    cropEl.style.top = (crop.y * 100) + '%';
+    cropEl.style.height = (sizePx / cur.img.naturalHeight * 100) + '%';
+  }
+
+  function clampCrop() {
+    var cur = current();
+    if (!cur) return;
+    var aspect = cur.img.naturalHeight / cur.img.naturalWidth; // h/w
+    crop.w = Math.min(Math.max(crop.w, 0.2), 1);
+    crop.x = Math.min(Math.max(crop.x, 0), 1 - crop.w);
+    var hFrac = crop.w / aspect; // 高さ比換算の一辺
+    crop.y = Math.min(Math.max(crop.y, 0), 1 - hFrac);
+  }
+
+  // ドラッグ（移動）
+  var drag = null;
+  function ptr(e) {
+    var r = frame.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  }
+  cropEl.addEventListener('pointerdown', function (e) {
+    if (e.target === handle) return;
+    e.preventDefault();
+    var p = ptr(e);
+    drag = { mode: 'move', dx: p.x - crop.x, dy: p.y - crop.y };
+    cropEl.setPointerCapture(e.pointerId);
+  });
+  handle.addEventListener('pointerdown', function (e) {
+    e.preventDefault(); e.stopPropagation();
+    drag = { mode: 'resize' };
+    handle.setPointerCapture(e.pointerId);
+  });
+  function onMove(e) {
+    if (!drag) return;
+    var p = ptr(e);
+    if (drag.mode === 'move') {
+      crop.x = p.x - drag.dx;
+      crop.y = p.y - drag.dy;
+    } else {
+      crop.w = p.x - crop.x;
+    }
+    clampCrop();
+    placeCrop();
+  }
+  cropEl.addEventListener('pointermove', onMove);
+  handle.addEventListener('pointermove', onMove);
+  function endDrag() { drag = null; }
+  cropEl.addEventListener('pointerup', endDrag);
+  cropEl.addEventListener('pointercancel', endDrag);
+  handle.addEventListener('pointerup', endDrag);
+  handle.addEventListener('pointercancel', endDrag);
+
+  $('prevBtn').addEventListener('click', function () { if (idx > 0) { idx--; render(); } });
+  $('nextBtn').addEventListener('click', function () { if (idx < files.length - 1) { idx++; render(); } });
+  $('presetBtn').addEventListener('click', function () {
+    crop = { x: PRESET.x, y: PRESET.y, w: PRESET.w };
+    clampCrop(); placeCrop();
+    showToast('枠を初期位置に戻したよ');
+  });
+
+  function cropToBlob(item, cb) {
+    var img = item.img;
+    var sx = crop.x * img.naturalWidth;
+    var sy = crop.y * img.naturalHeight;
+    var sw = crop.w * img.naturalWidth;
+    var c = document.createElement('canvas');
+    c.width = OUT; c.height = OUT;
+    var ctx = c.getContext('2d');
+    ctx.drawImage(img, sx, sy, sw, sw, 0, 0, OUT, OUT);
+    c.toBlob(function (b) { cb(b); }, 'image/jpeg', 0.88);
+  }
+
+  function download(blob, name) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 1500);
+  }
+
+  function pad(n) { return ('00' + n).slice(-3); }
+
+  $('saveOneBtn').addEventListener('click', function () {
+    var cur = current();
+    if (!cur) return;
+    cropToBlob(cur, function (b) {
+      if (!b) { showToast('保存に失敗した…'); return; }
+      download(b, 'artwork-' + pad(idx + 1) + '.jpg');
+      showToast('保存したよ（artwork-' + pad(idx + 1) + '.jpg）');
+    });
+  });
+
+  $('saveAllBtn').addEventListener('click', function () {
+    if (!files.length) return;
+    var i = 0;
+    showToast('全' + files.length + '枚を保存していくよ');
+    function next() {
+      if (i >= files.length) { showToast('全部保存できたよ！'); return; }
+      var item = files[i], n = i + 1;
+      cropToBlob(item, function (b) {
+        if (b) download(b, 'artwork-' + pad(n) + '.jpg');
+        i++;
+        setTimeout(next, 450);
+      });
+    }
+    next();
+  });
+
+  window.addEventListener('resize', placeCrop);
+})();
+</script>
+</body>
+</html>
